@@ -1,0 +1,6 @@
+{
+  "name": "Беседа",
+  "description": "Быстрый и удобный чат с умным ботом: потоковые ответы, режимы общения, история диалогов, загрузка изображений и поддержка Markdown.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

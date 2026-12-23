@@ -1,0 +1,180 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidPersona(persona) {
+      return persona in ['assistant', 'editor', 'developer', 'tutor'];
+    }
+
+    function isValidModelVersion(version) {
+      return version in [
+        'ghost-1.0',
+        'ghost-1.2',
+        'echo-2.0',
+        'pulse-2.5',
+        'spark-3.0',
+        'prism-3.5',
+        'nova-4.0',
+        'cipher-4.5',
+        'vector-5.0',
+        'orbit-6.0',
+        'apex-7.0',
+        'sovereign-9.0'
+      ];
+    }
+
+    // Validation blueprint: UserProfile
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'nickname', 'email', 'defaultModelVersion', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'nickname', 'bio', 'email', 'defaultModelVersion', 'createdAt', 'updatedAt']) &&
+        data.uid is string && data.uid == userId && data.uid == request.auth.uid && isValidId(data.uid) &&
+        data.nickname is string && data.nickname.size() >= 2 && data.nickname.size() <= 40 &&
+        (!('bio' in data) || (data.bio is string && data.bio.size() <= 240)) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 && data.email == request.auth.token.email &&
+        data.defaultModelVersion is string && isValidModelVersion(data.defaultModelVersion) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Validation blueprint: Conversation
+    function isValidConversation(data, userId, conversationId) {
+      return data.keys().hasAll(['id', 'ownerId', 'title', 'persona', 'modelVersion', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'ownerId', 'title', 'persona', 'modelVersion', 'createdAt', 'updatedAt']) &&
+        data.id is string && data.id == conversationId && isValidId(data.id) &&
+        data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid && isValidId(data.ownerId) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+        data.persona is string && isValidPersona(data.persona) &&
+        data.modelVersion is string && isValidModelVersion(data.modelVersion) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Validation blueprint: Message
+    function isValidMessage(data, userId, conversationId, messageId) {
+      return data.keys().hasAll(['id', 'ownerId', 'conversationId', 'role', 'text', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'ownerId', 'conversationId', 'role', 'text', 'modelVersion', 'attachmentNames', 'error', 'createdAt']) &&
+        data.id is string && data.id == messageId && isValidId(data.id) &&
+        data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid && isValidId(data.ownerId) &&
+        data.conversationId is string && data.conversationId == conversationId && isValidId(data.conversationId) &&
+        data.role in ['user', 'assistant'] &&
+        data.text is string && data.text.size() <= 40000 &&
+        (!('modelVersion' in data) || (data.modelVersion is string && isValidModelVersion(data.modelVersion))) &&
+        (!('attachmentNames' in data) || (
+          data.attachmentNames is list &&
+          data.attachmentNames.size() <= 4 &&
+          (data.attachmentNames.size() == 0 || (data.attachmentNames[0] is string && data.attachmentNames[0].size() <= 120))
+        )) &&
+        (!('error' in data) || (data.error is string && data.error.size() <= 600)) &&
+        data.createdAt is timestamp;
+    }
+
+    function ownsParentConversation(userId, conversationId) {
+      return exists(/databases/$(database)/documents/users/$(userId)/conversations/$(conversationId)) &&
+        get(/databases/$(database)/documents/users/$(userId)/conversations/$(conversationId)).data.ownerId == request.auth.uid;
+    }
+
+    // /users/{userId} - strictly owner-only PII isolation, no list enumeration
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['nickname', 'bio', 'defaultModelVersion', 'updatedAt']);
+      allow delete: if isValidId(userId) && isOwner(userId);
+
+      // /users/{userId}/conversations/{conversationId}
+      match /conversations/{conversationId} {
+        allow get: if isValidId(userId) && isValidId(conversationId) &&
+          isOwner(userId) &&
+          existing().ownerId == request.auth.uid;
+        allow list: if isValidId(userId) &&
+          isOwner(userId) &&
+          existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(conversationId) &&
+          isOwner(userId) &&
+          isValidConversation(incoming(), userId, conversationId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(conversationId) &&
+          isOwner(userId) &&
+          isValidConversation(incoming(), userId, conversationId) &&
+          existing().ownerId == request.auth.uid &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'persona', 'modelVersion', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(conversationId) &&
+          isOwner(userId) &&
+          existing().ownerId == request.auth.uid;
+
+        // /users/{userId}/conversations/{conversationId}/messages/{messageId}
+        match /messages/{messageId} {
+          allow get: if isValidId(userId) && isValidId(conversationId) && isValidId(messageId) &&
+            isOwner(userId) &&
+            existing().ownerId == request.auth.uid;
+          allow list: if isValidId(userId) && isValidId(conversationId) &&
+            isOwner(userId) &&
+            existing().ownerId == request.auth.uid;
+          allow create: if isValidId(userId) && isValidId(conversationId) && isValidId(messageId) &&
+            isOwner(userId) &&
+            isValidMessage(incoming(), userId, conversationId, messageId) &&
+            incoming().createdAt == request.time &&
+            ownsParentConversation(userId, conversationId);
+          allow update: if isValidId(userId) && isValidId(conversationId) && isValidId(messageId) &&
+            isOwner(userId) &&
+            isValidMessage(incoming(), userId, conversationId, messageId) &&
+            existing().ownerId == request.auth.uid &&
+            incoming().id == existing().id &&
+            incoming().ownerId == existing().ownerId &&
+            incoming().conversationId == existing().conversationId &&
+            incoming().role == existing().role &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['text', 'error', 'modelVersion']);
+          allow delete: if isValidId(userId) && isValidId(conversationId) && isValidId(messageId) &&
+            isOwner(userId) &&
+            existing().ownerId == request.auth.uid;
+        }
+      }
+    }
+  }
+}
